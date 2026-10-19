@@ -14,6 +14,8 @@ const APP_ID: &str = "io.github.membboard.MemBoard";
 const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 const RECENT_GROUP: &str = "Последние";
 const RECENT_LIMIT: usize = 60;
+const DEFAULT_COLUMNS: u32 = 6;
+const DEFAULT_THUMBNAIL_SIZE: i32 = 96;
 
 #[derive(Default, Deserialize, Serialize)]
 struct Settings {
@@ -22,6 +24,21 @@ struct Settings {
     recent_stickers: Vec<PathBuf>,
     #[serde(default)]
     close_on_copy: bool,
+    #[serde(default = "default_columns")]
+    grid_columns: u32,
+    #[serde(default = "default_thumbnail_size")]
+    thumbnail_size: i32,
+    #[serde(default)]
+    centered_window: bool,
+    #[serde(default)]
+    active_group: Option<String>,
+}
+
+fn default_columns() -> u32 {
+    DEFAULT_COLUMNS
+}
+fn default_thumbnail_size() -> i32 {
+    DEFAULT_THUMBNAIL_SIZE
 }
 
 struct Animation {
@@ -46,7 +63,10 @@ struct State {
     close_on_copy: bool,
     animations: Vec<Animation>,
     render_generation: u64,
-    clipboard_texture: Option<gdk::Texture>,
+    grid_columns: u32,
+    thumbnail_size: i32,
+    centered_window: bool,
+    clipboard_content: Option<gdk::ContentProvider>,
 }
 
 fn main() -> glib::ExitCode {
@@ -56,11 +76,17 @@ fn main() -> glib::ExitCode {
 }
 
 fn build_ui(app: &adw::Application) {
+    let settings = load_settings();
+    let (window_width, window_height) = if settings.centered_window {
+        (600, 440)
+    } else {
+        (760, 560)
+    };
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Mem Board")
-        .default_width(760)
-        .default_height(560)
+        .default_width(window_width)
+        .default_height(window_height)
         .build();
     window.set_size_request(460, 360);
     let toolbar = adw::ToolbarView::new();
@@ -116,8 +142,8 @@ fn build_ui(app: &adw::Application) {
     let scroller = gtk::ScrolledWindow::builder().vexpand(true).build();
     let flow = gtk::FlowBox::new();
     flow.set_selection_mode(gtk::SelectionMode::None);
-    flow.set_min_children_per_line(3);
-    flow.set_max_children_per_line(8);
+    flow.set_min_children_per_line(DEFAULT_COLUMNS);
+    flow.set_max_children_per_line(DEFAULT_COLUMNS);
     flow.set_row_spacing(12);
     flow.set_column_spacing(12);
     flow.set_margin_top(12);
@@ -133,11 +159,10 @@ fn build_ui(app: &adw::Application) {
     toolbar.set_content(Some(&toasts));
     window.set_content(Some(&toolbar));
 
-    let settings = load_settings();
     let state = Rc::new(RefCell::new(State {
         directory: settings.sticker_directory.filter(|p| p.is_dir()),
         groups: BTreeMap::new(),
-        active: "Все".into(),
+        active: settings.active_group.clone().unwrap_or_else(|| "Все".into()),
         flow,
         tabs,
         stack,
@@ -155,7 +180,10 @@ fn build_ui(app: &adw::Application) {
         close_on_copy: settings.close_on_copy,
         animations: Vec::new(),
         render_generation: 0,
-        clipboard_texture: None,
+        grid_columns: settings.grid_columns.clamp(3, 12),
+        thumbnail_size: settings.thumbnail_size.clamp(64, 256),
+        centered_window: settings.centered_window,
+        clipboard_content: None,
     }));
     chooser(&choose, &state);
     chooser(&select, &state);
@@ -163,6 +191,7 @@ fn build_ui(app: &adw::Application) {
         let state = state.clone();
         recent.connect_clicked(move |_| {
             state.borrow_mut().active = RECENT_GROUP.into();
+            save_state(&state.borrow());
             render(&state);
         });
     }
@@ -187,7 +216,11 @@ fn build_ui(app: &adw::Application) {
         search.connect_search_changed(move |_| render(&state));
     }
     scan(&state);
+    apply_grid(&state);
     start_animation_clock(&state);
+    if settings.centered_window {
+        window.unmaximize();
+    }
     window.present();
 }
 
@@ -230,9 +263,60 @@ fn show_preferences(state: &Rc<RefCell<State>>) {
         });
     }
     group.add(&close_on_copy);
+    let grid_group = adw::PreferencesGroup::new();
+    grid_group.set_title("Сетка стикеров");
+    let columns = adw::SpinRow::with_range(3.0, 12.0, 1.0);
+    columns.set_title("Столбцов");
+    columns.set_subtitle("Фиксированное число плиток в строке");
+    columns.set_value(state.borrow().grid_columns as f64);
+    {
+        let state = state.clone();
+        columns.connect_value_notify(move |row| {
+            state.borrow_mut().grid_columns = row.value() as u32;
+            apply_grid(&state);
+            save_state(&state.borrow());
+        });
+    }
+    let size = adw::SpinRow::with_range(64.0, 256.0, 8.0);
+    size.set_title("Размер плитки");
+    size.set_subtitle("Размер превью в пикселях");
+    size.set_value(state.borrow().thumbnail_size as f64);
+    {
+        let state = state.clone();
+        size.connect_value_notify(move |row| {
+            state.borrow_mut().thumbnail_size = row.value() as i32;
+            render(&state);
+            save_state(&state.borrow());
+        });
+    }
+    grid_group.add(&columns);
+    grid_group.add(&size);
+    let centered = adw::SwitchRow::builder()
+        .title("Открывать компактным окном")
+        .subtitle("Окно запускается неразвёрнутым; его положение выбирает система")
+        .build();
+    centered.set_active(state.borrow().centered_window);
+    {
+        let state = state.clone();
+        centered.connect_active_notify(move |row| {
+            state.borrow_mut().centered_window = row.is_active();
+            save_state(&state.borrow());
+        });
+    }
+    let window_group = adw::PreferencesGroup::new();
+    window_group.set_title("Окно");
+    window_group.add(&centered);
     page.add(&group);
+    page.add(&grid_group);
+    page.add(&window_group);
     dialog.add(&page);
     dialog.present(Some(&state.borrow().window));
+}
+
+fn apply_grid(state: &Rc<RefCell<State>>) {
+    let state = state.borrow();
+    state.flow.set_min_children_per_line(state.grid_columns);
+    state.flow.set_max_children_per_line(state.grid_columns);
 }
 
 fn scan(state: &Rc<RefCell<State>>) {
@@ -307,6 +391,51 @@ fn is_image(path: &Path) -> bool {
         .is_some_and(|x| EXTENSIONS.iter().any(|e| x.eq_ignore_ascii_case(e)))
 }
 
+fn is_animated_format(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("gif") || extension.eq_ignore_ascii_case("webp")
+    })
+}
+
+/// Static images are decoded once and persisted as small PNG previews. The key
+/// contains their metadata, so changing a sticker automatically invalidates its cache entry.
+fn cached_thumbnail(source: &Path, size: i32) -> PathBuf {
+    if is_animated_format(source) {
+        return source.to_path_buf();
+    }
+    let Ok(metadata) = fs::metadata(source) else {
+        return source.to_path_buf();
+    };
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|time| time.as_nanos())
+        .unwrap_or_default();
+    let key = format!("{}:{modified}:{}:{size}", source.display(), metadata.len());
+    let Some(digest) = glib::compute_checksum_for_data(glib::ChecksumType::Sha256, key.as_bytes())
+    else {
+        return source.to_path_buf();
+    };
+    let cache_dir = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .map(|base| base.join("mem-board/thumbnails"));
+    let Some(cache_dir) = cache_dir else {
+        return source.to_path_buf();
+    };
+    let cache_file = cache_dir.join(format!("{digest}.png"));
+    if cache_file.is_file() {
+        return cache_file;
+    }
+    if let Ok(pixbuf) = gdk_pixbuf::Pixbuf::from_file_at_scale(source, size * 2, size * 2, true) {
+        if fs::create_dir_all(&cache_dir).is_ok() && pixbuf.savev(&cache_file, "png", &[]).is_ok() {
+            return cache_file;
+        }
+    }
+    source.to_path_buf()
+}
+
 fn render_tabs(state: &Rc<RefCell<State>>) {
     let (tabs, groups, active) = {
         let s = state.borrow();
@@ -326,6 +455,7 @@ fn render_tabs(state: &Rc<RefCell<State>>) {
         button.connect_toggled(move |button| {
             if button.is_active() && state.borrow().active != name {
                 state.borrow_mut().active = name.clone();
+                save_state(&state.borrow());
                 render(&state);
             }
         });
@@ -417,7 +547,7 @@ fn queue_sticker_buttons(state: &Rc<RefCell<State>>, shown: Vec<PathBuf>) {
         if state.borrow().render_generation != generation {
             return glib::ControlFlow::Break;
         }
-        for _ in 0..12 {
+        for _ in 0..1 {
             let Some(path) = pending.borrow_mut().pop_front() else {
                 return glib::ControlFlow::Break;
             };
@@ -435,12 +565,16 @@ fn image_button(path: PathBuf, state: &Rc<RefCell<State>>) -> gtk::Button {
         .file_name()
         .map_or_else(|| "стикер".into(), |n| n.to_string_lossy().into_owned());
     button.set_tooltip_text(Some(&format!("{label}\nНажмите, чтобы скопировать")));
+    let thumbnail_size = state.borrow().thumbnail_size;
     let picture = animated_picture(&path, state).unwrap_or_else(|| {
         let picture = gtk::Picture::new();
-        picture.set_file(Some(&gio::File::for_path(&path)));
+        picture.set_file(Some(&gio::File::for_path(cached_thumbnail(
+            &path,
+            thumbnail_size,
+        ))));
         picture
     });
-    picture.set_size_request(96, 96);
+    picture.set_size_request(thumbnail_size, thumbnail_size);
     picture.set_content_fit(gtk::ContentFit::Contain);
     button.set_child(Some(&picture));
     let state = state.clone();
@@ -497,36 +631,54 @@ fn start_animation_clock(state: &Rc<RefCell<State>>) {
 }
 
 fn copy(state: &Rc<RefCell<State>>, path: &Path) {
-    match gdk::Texture::from_file(&gio::File::for_path(path)) {
-        Ok(texture) => {
-            if let Some(display) = gdk::Display::default() {
-                display.clipboard().set(&texture.to_value());
-                let (close_on_copy, window) = {
-                    let mut state = state.borrow_mut();
-                    state.clipboard_texture = Some(texture);
-                    state.recent.retain(|sticker| sticker != path);
-                    state.recent.insert(0, path.to_path_buf());
-                    state.recent.truncate(RECENT_LIMIT);
-                    save_state(&state);
-                    (state.close_on_copy, state.window.clone())
-                };
-                let name = path
-                    .file_stem()
-                    .map_or_else(|| "Стикер".into(), |n| n.to_string_lossy().into_owned());
-                state.borrow().toasts.add_toast(adw::Toast::new(&format!(
-                    "«{name}» скопирован в буфер обмена"
-                )));
-                // Hiding feels like closing to the user, while retaining the
-                // Wayland clipboard owner until the pasted data is requested.
-                if close_on_copy {
-                    window.set_visible(false);
-                }
-            }
-        }
-        Err(error) => state
+    if !path.is_file() {
+        state
             .borrow()
             .toasts
-            .add_toast(adw::Toast::new(&format!("Не удалось скопировать: {error}"))),
+            .add_toast(adw::Toast::new("Файл стикера больше недоступен"));
+        return;
+    }
+
+    let Some(display) = gdk::Display::default() else {
+        return;
+    };
+
+    // Telegram Desktop reads pasted files through QMimeData::urls(), which
+    // consumes text/uri-list. Keeping the clipboard to this format makes it
+    // receive the original path and bytes instead of a decoded image.
+    let uri = gio::File::for_path(path).uri();
+    let uri_list = format!("{uri}\r\n");
+    let provider = gdk::ContentProvider::for_bytes(
+        "text/uri-list",
+        &glib::Bytes::from_owned(uri_list.into_bytes()),
+    );
+    if display.clipboard().set_content(Some(&provider)).is_err() {
+        state
+            .borrow()
+            .toasts
+            .add_toast(adw::Toast::new("Не удалось передать файл в буфер обмена"));
+        return;
+    }
+
+    let (close_on_copy, window) = {
+        let mut state = state.borrow_mut();
+        state.clipboard_content = Some(provider);
+        state.recent.retain(|sticker| sticker != path);
+        state.recent.insert(0, path.to_path_buf());
+        state.recent.truncate(RECENT_LIMIT);
+        save_state(&state);
+        (state.close_on_copy, state.window.clone())
+    };
+    let name = path
+        .file_stem()
+        .map_or_else(|| "Стикер".into(), |n| n.to_string_lossy().into_owned());
+    state
+        .borrow()
+        .toasts
+        .add_toast(adw::Toast::new(&format!("Файл «{name}» передан в буфер обмена")));
+    // Keep the Wayland clipboard owner alive until the target app requests data.
+    if close_on_copy {
+        window.set_visible(false);
     }
 }
 
@@ -551,6 +703,10 @@ fn save_state(state: &State) {
             sticker_directory: state.directory.clone(),
             recent_stickers: state.recent.clone(),
             close_on_copy: state.close_on_copy,
+            grid_columns: state.grid_columns,
+            thumbnail_size: state.thumbnail_size,
+            centered_window: state.centered_window,
+            active_group: Some(state.active.clone()),
         }) {
             let _ = fs::write(path, text);
         }
