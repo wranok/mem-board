@@ -3,12 +3,13 @@ use gtk::{gdk, gio, glib};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, SystemTime},
 };
-use std::{collections::VecDeque, time::SystemTime};
 
 const APP_ID: &str = "io.github.membboard.MemBoard";
 const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp"];
@@ -16,8 +17,18 @@ const RECENT_GROUP: &str = "Последние";
 const RECENT_LIMIT: usize = 60;
 const DEFAULT_COLUMNS: u32 = 6;
 const DEFAULT_THUMBNAIL_SIZE: i32 = 96;
+/// Decoding runs on this many low-priority threads, so a large folder never
+/// takes over every CPU core.
+const LOADER_THREADS: usize = 2;
+/// Decoded GIF/WebP animations kept for quick tab switching while the window is open.
+const ANIMATION_CACHE_LIMIT: usize = 48;
+const STYLE: &str = "
+gridview.stickers { background: none; }
+gridview.stickers > child { padding: 6px; border-radius: 12px; }
+gridview.stickers > child:hover { background: alpha(currentColor, 0.08); }
+";
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Settings {
     sticker_directory: Option<PathBuf>,
     #[serde(default)]
@@ -32,6 +43,23 @@ struct Settings {
     centered_window: bool,
     #[serde(default)]
     active_group: Option<String>,
+    #[serde(default = "default_true")]
+    stay_in_background: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            sticker_directory: None,
+            recent_stickers: Vec::new(),
+            close_on_copy: false,
+            grid_columns: DEFAULT_COLUMNS,
+            thumbnail_size: DEFAULT_THUMBNAIL_SIZE,
+            centered_window: false,
+            active_group: None,
+            stay_in_background: true,
+        }
+    }
 }
 
 fn default_columns() -> u32 {
@@ -40,17 +68,163 @@ fn default_columns() -> u32 {
 fn default_thumbnail_size() -> i32 {
     DEFAULT_THUMBNAIL_SIZE
 }
+fn default_true() -> bool {
+    true
+}
 
-struct Animation {
-    picture: glib::WeakRef<gtk::Picture>,
-    iterator: gdk_pixbuf::PixbufAnimationIter,
+enum Job {
+    Thumbnail(PathBuf, i32),
+    Animation(PathBuf),
+}
+
+enum Loaded {
+    Thumbnail(PathBuf, i32, Option<gdk::Texture>),
+    Animation(PathBuf, Option<SendAnimation>),
+}
+
+/// A freshly decoded animation handed from a loader thread to the GTK thread.
+struct SendAnimation(gdk_pixbuf::PixbufAnimation);
+// SAFETY: the animation is created on a loader thread and is never touched
+// there again after it is sent; from then on only the GTK thread uses it.
+// GObject reference counting is atomic, so moving ownership is sound.
+unsafe impl Send for SendAnimation {}
+
+#[derive(Default)]
+struct Queue {
+    urgent: VecDeque<Job>,
+    background: VecDeque<Job>,
+}
+
+/// A small pool of decoding threads. Idle threads sleep on a condition
+/// variable, so the loader costs no CPU once its queue is empty.
+#[derive(Clone)]
+struct Loader {
+    shared: Arc<(Mutex<Queue>, Condvar)>,
+}
+
+impl Loader {
+    fn start(sender: async_channel::Sender<Loaded>) -> Self {
+        let shared = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
+        for _ in 0..LOADER_THREADS {
+            let shared = shared.clone();
+            let sender = sender.clone();
+            let _ = std::thread::Builder::new()
+                .name("mem-board-loader".into())
+                .spawn(move || {
+                    lower_thread_priority();
+                    loop {
+                        let job = {
+                            let (lock, ready) = &*shared;
+                            let mut queue = lock.lock().unwrap();
+                            loop {
+                                if let Some(job) = queue
+                                    .urgent
+                                    .pop_front()
+                                    .or_else(|| queue.background.pop_front())
+                                {
+                                    break job;
+                                }
+                                queue = ready.wait(queue).unwrap();
+                            }
+                        };
+                        if sender.send_blocking(run_job(job)).is_err() {
+                            return;
+                        }
+                    }
+                });
+        }
+        Self { shared }
+    }
+
+    fn push(&self, job: Job, urgent: bool) {
+        let (lock, ready) = &*self.shared;
+        let mut queue = lock.lock().unwrap();
+        if urgent {
+            queue.urgent.push_back(job);
+        } else {
+            queue.background.push_back(job);
+        }
+        ready.notify_one();
+    }
+
+    fn clear(&self) {
+        let mut queue = self.shared.0.lock().unwrap();
+        queue.urgent.clear();
+        queue.background.clear();
+    }
+}
+
+/// On Linux `setpriority(PRIO_PROCESS, 0, …)` changes only the calling thread,
+/// so decoding yields to the desktop and the GTK thread whenever they need the CPU.
+fn lower_thread_priority() {
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS as _, 0, 10);
+    }
+}
+
+fn run_job(job: Job) -> Loaded {
+    match job {
+        Job::Thumbnail(path, pixels) => {
+            let texture = load_thumbnail(&path, pixels);
+            Loaded::Thumbnail(path, pixels, texture)
+        }
+        Job::Animation(path) => {
+            let animation = gdk_pixbuf::PixbufAnimation::from_file(&path)
+                .ok()
+                .filter(|animation| !animation.is_static_image())
+                .map(SendAnimation);
+            Loaded::Animation(path, animation)
+        }
+    }
+}
+
+fn load_thumbnail(source: &Path, pixels: i32) -> Option<gdk::Texture> {
+    if let Some(cache_file) = thumbnail_cache_path(source, pixels) {
+        if let Ok(texture) = gdk::Texture::from_filename(&cache_file) {
+            return Some(texture);
+        }
+        // For GIF/WebP this decodes only the first frame.
+        let pixbuf =
+            gdk_pixbuf::Pixbuf::from_file_at_scale(source, pixels, pixels, true).ok()?;
+        if let Some(parent) = cache_file.parent() {
+            if fs::create_dir_all(parent).is_ok() {
+                let _ = pixbuf.savev(&cache_file, "png", &[]);
+            }
+        }
+        #[allow(deprecated)]
+        return Some(gdk::Texture::for_pixbuf(&pixbuf));
+    }
+    let pixbuf = gdk_pixbuf::Pixbuf::from_file_at_scale(source, pixels, pixels, true).ok()?;
+    #[allow(deprecated)]
+    Some(gdk::Texture::for_pixbuf(&pixbuf))
+}
+
+/// Previews (the first frame for GIF/WebP) are persisted as small PNG files.
+/// The key contains the file's metadata, so changing a sticker invalidates its entry.
+fn thumbnail_cache_path(source: &Path, pixels: i32) -> Option<PathBuf> {
+    let metadata = fs::metadata(source).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|time| time.as_nanos())
+        .unwrap_or_default();
+    let key = format!("{}:{modified}:{}:px{pixels}", source.display(), metadata.len());
+    let digest = glib::compute_checksum_for_data(glib::ChecksumType::Sha256, key.as_bytes())?;
+    let cache_dir = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?
+        .join("mem-board/thumbnails");
+    Some(cache_dir.join(format!("{digest}.png")))
 }
 
 struct State {
     directory: Option<PathBuf>,
     groups: BTreeMap<String, Vec<PathBuf>>,
     active: String,
-    flow: gtk::FlowBox,
+    store: gio::ListStore,
+    grid: gtk::GridView,
+    scroller: gtk::ScrolledWindow,
     tabs: gtk::Box,
     stack: gtk::Stack,
     empty: adw::StatusPage,
@@ -61,22 +235,56 @@ struct State {
     clear_recent: gtk::Button,
     recent: Vec<PathBuf>,
     close_on_copy: bool,
-    animations: Vec<Animation>,
-    render_generation: u64,
     grid_columns: u32,
     thumbnail_size: i32,
     centered_window: bool,
+    stay_in_background: bool,
+    hold: Option<gio::ApplicationHoldGuard>,
     clipboard_content: Option<gdk::ContentProvider>,
+    loader: Loader,
+    /// Pixel size of the decoded previews: tile size × display scale.
+    thumbnail_pixels: i32,
+    /// Decoded previews kept in memory, so tabs and a reopened window show at once.
+    textures: HashMap<PathBuf, gdk::Texture>,
+    thumbnails_requested: HashSet<PathBuf>,
+    /// Tiles GTK has currently bound: roughly what is on screen.
+    bound: HashMap<PathBuf, glib::WeakRef<gtk::Picture>>,
+    animations: HashMap<PathBuf, gdk_pixbuf::PixbufAnimationIter>,
+    animation_cache: HashMap<PathBuf, gdk_pixbuf::PixbufAnimation>,
+    animation_order: VecDeque<PathBuf>,
+    animations_requested: HashSet<PathBuf>,
+    tick_scheduled: bool,
 }
 
 fn main() -> glib::ExitCode {
     let app = adw::Application::builder().application_id(APP_ID).build();
-    app.connect_activate(build_ui);
+    // A second launch only re-presents the window of the running instance,
+    // which still has every preview in memory.
+    app.connect_activate(|app| match app.windows().first() {
+        Some(window) => window.present(),
+        None => build_ui(app),
+    });
+    let quit = gio::SimpleAction::new("quit", None);
+    {
+        let app = app.clone();
+        quit.connect_activate(move |_, _| app.quit());
+    }
+    app.add_action(&quit);
+    app.set_accels_for_action("app.quit", &["<Control>q"]);
     app.run()
 }
 
 fn build_ui(app: &adw::Application) {
     let settings = load_settings();
+    let css = gtk::CssProvider::new();
+    css.load_from_string(STYLE);
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
     let (window_width, window_height) = if settings.centered_window {
         (600, 440)
     } else {
@@ -139,19 +347,26 @@ fn build_ui(app: &adw::Application) {
     select.add_css_class("suggested-action");
     empty.set_child(Some(&select));
     stack.add_named(&empty, Some("empty"));
-    let scroller = gtk::ScrolledWindow::builder().vexpand(true).build();
-    let flow = gtk::FlowBox::new();
-    flow.set_selection_mode(gtk::SelectionMode::None);
-    flow.set_min_children_per_line(DEFAULT_COLUMNS);
-    flow.set_max_children_per_line(DEFAULT_COLUMNS);
-    flow.set_row_spacing(12);
-    flow.set_column_spacing(12);
-    flow.set_margin_top(12);
-    flow.set_margin_bottom(18);
-    flow.set_margin_start(18);
-    flow.set_margin_end(18);
-    flow.set_homogeneous(true);
-    scroller.set_child(Some(&flow));
+
+    // GridView creates widgets only for the tiles on screen and recycles them
+    // while scrolling, so a tab of any size is laid out immediately.
+    let store = gio::ListStore::new::<gtk::StringObject>();
+    let factory = gtk::SignalListItemFactory::new();
+    let grid = gtk::GridView::new(
+        Some(gtk::NoSelection::new(Some(store.clone()))),
+        Some(factory.clone()),
+    );
+    grid.add_css_class("stickers");
+    grid.set_single_click_activate(true);
+    grid.set_margin_top(6);
+    grid.set_margin_bottom(12);
+    grid.set_margin_start(12);
+    grid.set_margin_end(12);
+    let scroller = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&grid)
+        .build();
     stack.add_named(&scroller, Some("stickers"));
     content.append(&stack);
     let toasts = adw::ToastOverlay::new();
@@ -159,11 +374,15 @@ fn build_ui(app: &adw::Application) {
     toolbar.set_content(Some(&toasts));
     window.set_content(Some(&toolbar));
 
+    let (sender, receiver) = async_channel::unbounded();
+    let thumbnail_size = settings.thumbnail_size.clamp(64, 256);
     let state = Rc::new(RefCell::new(State {
         directory: settings.sticker_directory.filter(|p| p.is_dir()),
         groups: BTreeMap::new(),
         active: settings.active_group.clone().unwrap_or_else(|| "Все".into()),
-        flow,
+        store,
+        grid: grid.clone(),
+        scroller,
         tabs,
         stack,
         empty,
@@ -178,13 +397,66 @@ fn build_ui(app: &adw::Application) {
             .filter(|p| p.is_file())
             .collect(),
         close_on_copy: settings.close_on_copy,
-        animations: Vec::new(),
-        render_generation: 0,
         grid_columns: settings.grid_columns.clamp(3, 12),
-        thumbnail_size: settings.thumbnail_size.clamp(64, 256),
+        thumbnail_size,
         centered_window: settings.centered_window,
+        stay_in_background: settings.stay_in_background,
+        hold: settings.stay_in_background.then(|| app.hold()),
         clipboard_content: None,
+        loader: Loader::start(sender),
+        thumbnail_pixels: thumbnail_size * window.scale_factor().max(1),
+        textures: HashMap::new(),
+        thumbnails_requested: HashSet::new(),
+        bound: HashMap::new(),
+        animations: HashMap::new(),
+        animation_cache: HashMap::new(),
+        animation_order: VecDeque::new(),
+        animations_requested: HashSet::new(),
+        tick_scheduled: false,
     }));
+    {
+        let weak = Rc::downgrade(&state);
+        glib::spawn_future_local(async move {
+            while let Ok(loaded) = receiver.recv().await {
+                let Some(state) = weak.upgrade() else { break };
+                handle_loaded(&state, loaded);
+            }
+        });
+    }
+    setup_factory(&factory, &state);
+    {
+        let state = state.clone();
+        grid.connect_activate(move |_, position| {
+            let path = state
+                .borrow()
+                .store
+                .item(position)
+                .and_downcast::<gtk::StringObject>()
+                .map(|item| PathBuf::from(item.string().as_str()));
+            if let Some(path) = path {
+                copy(&state, &path);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        window.connect_close_request(move |window| {
+            if state.borrow().stay_in_background {
+                window.set_visible(false);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        window.connect_visible_notify(move |window| window_visibility_changed(&state, window));
+    }
+    {
+        let state = state.clone();
+        window.connect_scale_factor_notify(move |_| reset_thumbnails(&state));
+    }
     chooser(&choose, &state);
     chooser(&select, &state);
     {
@@ -192,6 +464,7 @@ fn build_ui(app: &adw::Application) {
         recent.connect_clicked(move |_| {
             state.borrow_mut().active = RECENT_GROUP.into();
             save_state(&state.borrow());
+            render_tabs(&state);
             render(&state);
         });
     }
@@ -217,11 +490,257 @@ fn build_ui(app: &adw::Application) {
     }
     scan(&state);
     apply_grid(&state);
-    start_animation_clock(&state);
     if settings.centered_window {
         window.unmaximize();
     }
     window.present();
+}
+
+fn setup_factory(factory: &gtk::SignalListItemFactory, state: &Rc<RefCell<State>>) {
+    factory.connect_setup(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let picture = gtk::Picture::new();
+        picture.set_content_fit(gtk::ContentFit::Contain);
+        picture.set_can_shrink(true);
+        item.set_child(Some(&picture));
+    });
+    {
+        let state = state.clone();
+        factory.connect_bind(move |_, item| {
+            if let Some((path, picture)) = list_item_parts(item) {
+                bind_tile(&state, path, &picture);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        factory.connect_unbind(move |_, item| {
+            if let Some((path, picture)) = list_item_parts(item) {
+                unbind_tile(&state, &path, &picture);
+            }
+        });
+    }
+}
+
+fn list_item_parts(item: &glib::Object) -> Option<(PathBuf, gtk::Picture)> {
+    let item = item.downcast_ref::<gtk::ListItem>()?;
+    let path = item.item().and_downcast::<gtk::StringObject>()?.string();
+    let picture = item.child().and_downcast::<gtk::Picture>()?;
+    Some((PathBuf::from(path.as_str()), picture))
+}
+
+fn bind_tile(state: &Rc<RefCell<State>>, path: PathBuf, picture: &gtk::Picture) {
+    let mut s = state.borrow_mut();
+    let size = s.thumbnail_size;
+    picture.set_size_request(size, size);
+    let label = path
+        .file_name()
+        .map_or_else(|| "стикер".into(), |n| n.to_string_lossy().into_owned());
+    picture.set_tooltip_text(Some(&format!("{label}\nНажмите, чтобы скопировать")));
+    match s.textures.get(&path) {
+        Some(texture) => picture.set_paintable(Some(texture)),
+        None => {
+            picture.set_paintable(None::<&gdk::Paintable>);
+            let pixels = s.thumbnail_pixels;
+            s.thumbnails_requested.insert(path.clone());
+            s.loader.push(Job::Thumbnail(path.clone(), pixels), true);
+        }
+    }
+    s.bound.insert(path.clone(), picture.downgrade());
+    if is_animated_format(&path) && s.window.is_visible() {
+        drop(s);
+        animate_tile(state, path);
+    }
+}
+
+fn unbind_tile(state: &Rc<RefCell<State>>, path: &Path, picture: &gtk::Picture) {
+    let mut s = state.borrow_mut();
+    let same_tile = s
+        .bound
+        .get(path)
+        .and_then(|weak| weak.upgrade())
+        .is_some_and(|bound| &bound == picture);
+    if same_tile {
+        s.bound.remove(path);
+        s.animations.remove(path);
+    }
+}
+
+/// Starts animating a bound GIF/WebP tile, decoding it on a loader thread first
+/// if needed. Its cached first frame stays on screen meanwhile.
+fn animate_tile(state: &Rc<RefCell<State>>, path: PathBuf) {
+    let mut s = state.borrow_mut();
+    if s.animations.contains_key(&path) {
+        return;
+    }
+    let Some(animation) = s.animation_cache.get(&path).cloned() else {
+        if s.animations_requested.insert(path.clone()) {
+            s.loader.push(Job::Animation(path), true);
+        }
+        return;
+    };
+    let Some(picture) = s.bound.get(&path).and_then(|weak| weak.upgrade()) else {
+        return;
+    };
+    let iterator = animation.iter(None);
+    #[allow(deprecated)]
+    picture.set_paintable(Some(&gdk::Texture::for_pixbuf(&iterator.pixbuf())));
+    s.animations.insert(path, iterator);
+    drop(s);
+    ensure_animation_tick(state);
+}
+
+fn handle_loaded(state: &Rc<RefCell<State>>, loaded: Loaded) {
+    match loaded {
+        Loaded::Thumbnail(path, pixels, texture) => {
+            let mut s = state.borrow_mut();
+            if pixels != s.thumbnail_pixels {
+                return;
+            }
+            let Some(texture) = texture else { return };
+            if !s.animations.contains_key(&path) {
+                if let Some(picture) = s.bound.get(&path).and_then(|weak| weak.upgrade()) {
+                    picture.set_paintable(Some(&texture));
+                }
+            }
+            s.textures.insert(path, texture);
+        }
+        Loaded::Animation(path, animation) => {
+            {
+                let mut s = state.borrow_mut();
+                if !s.animations_requested.remove(&path) || !s.window.is_visible() {
+                    return;
+                }
+                let Some(SendAnimation(animation)) = animation else {
+                    return;
+                };
+                s.animation_cache.insert(path.clone(), animation);
+                s.animation_order.retain(|cached| cached != &path);
+                s.animation_order.push_back(path.clone());
+                while s.animation_order.len() > ANIMATION_CACHE_LIMIT {
+                    if let Some(oldest) = s.animation_order.pop_front() {
+                        s.animation_cache.remove(&oldest);
+                    }
+                }
+                if !s.bound.contains_key(&path) {
+                    return;
+                }
+            }
+            animate_tile(state, path);
+        }
+    }
+}
+
+/// One timer drives every visible animation. It is scheduled for the nearest
+/// frame change and stops entirely when nothing animates or the window is hidden.
+fn ensure_animation_tick(state: &Rc<RefCell<State>>) {
+    let delay = {
+        let mut s = state.borrow_mut();
+        if s.tick_scheduled || s.animations.is_empty() || !s.window.is_visible() {
+            return;
+        }
+        s.tick_scheduled = true;
+        next_frame_delay(&s)
+    };
+    let weak = Rc::downgrade(state);
+    glib::timeout_add_local_once(delay, move || {
+        if let Some(state) = weak.upgrade() {
+            state.borrow_mut().tick_scheduled = false;
+            advance_animations(&state);
+            ensure_animation_tick(&state);
+        }
+    });
+}
+
+fn next_frame_delay(state: &State) -> Duration {
+    state
+        .animations
+        .values()
+        .filter_map(|iterator| iterator.delay_time())
+        .min()
+        .unwrap_or(Duration::from_millis(100))
+        .clamp(Duration::from_millis(20), Duration::from_secs(1))
+}
+
+fn advance_animations(state: &Rc<RefCell<State>>) {
+    let s = &mut *state.borrow_mut();
+    if !s.window.is_visible() {
+        return;
+    }
+    let now = SystemTime::now();
+    let bound = &s.bound;
+    s.animations.retain(|path, iterator| {
+        let Some(picture) = bound.get(path).and_then(|weak| weak.upgrade()) else {
+            return false;
+        };
+        if iterator.advance(now) {
+            #[allow(deprecated)]
+            picture.set_paintable(Some(&gdk::Texture::for_pixbuf(&iterator.pixbuf())));
+        }
+        true
+    });
+}
+
+/// A hidden window keeps only its static previews: animations are released and
+/// no timer runs, so the resident app uses no CPU in the background.
+fn window_visibility_changed(state: &Rc<RefCell<State>>, window: &adw::ApplicationWindow) {
+    if window.is_visible() {
+        let animated: Vec<PathBuf> = state
+            .borrow()
+            .bound
+            .keys()
+            .filter(|path| is_animated_format(path))
+            .cloned()
+            .collect();
+        for path in animated {
+            animate_tile(state, path);
+        }
+    } else {
+        let mut s = state.borrow_mut();
+        s.animations.clear();
+        s.animation_cache.clear();
+        s.animation_order.clear();
+        s.animations_requested.clear();
+        let s = &*s;
+        for (path, weak) in &s.bound {
+            if let (Some(picture), Some(texture)) = (weak.upgrade(), s.textures.get(path)) {
+                picture.set_paintable(Some(texture));
+            }
+        }
+    }
+}
+
+/// Queue previews for every sticker in the folder, active tab first, so that
+/// switching tabs finds them already decoded. This runs once per scan.
+fn prewarm_thumbnails(state: &Rc<RefCell<State>>) {
+    let s = &mut *state.borrow_mut();
+    let pixels = s.thumbnail_pixels;
+    let active = s.groups.get(&s.active).into_iter().flatten();
+    let everything = s.groups.get("Все").into_iter().flatten();
+    for path in active.chain(s.recent.iter()).chain(everything) {
+        if !s.textures.contains_key(path) && s.thumbnails_requested.insert(path.clone()) {
+            s.loader.push(Job::Thumbnail(path.clone(), pixels), false);
+        }
+    }
+}
+
+/// Drops every decoded preview after the tile size or display scale changes.
+fn reset_thumbnails(state: &Rc<RefCell<State>>) {
+    {
+        let mut s = state.borrow_mut();
+        let pixels = s.thumbnail_size * s.window.scale_factor().max(1);
+        if pixels == s.thumbnail_pixels && !s.textures.is_empty() {
+            return;
+        }
+        s.thumbnail_pixels = pixels;
+        s.loader.clear();
+        s.textures.clear();
+        s.thumbnails_requested.clear();
+    }
+    render(state);
+    prewarm_thumbnails(state);
 }
 
 fn chooser(button: &gtk::Button, state: &Rc<RefCell<State>>) {
@@ -263,6 +782,25 @@ fn show_preferences(state: &Rc<RefCell<State>>) {
         });
     }
     group.add(&close_on_copy);
+    let stay = adw::SwitchRow::builder()
+        .title("Оставаться в фоне")
+        .subtitle("Закрытие окна только прячет его, и повторное открытие мгновенное. Ctrl+Q завершает программу")
+        .build();
+    stay.set_active(state.borrow().stay_in_background);
+    {
+        let state = state.clone();
+        stay.connect_active_notify(move |row| {
+            let mut s = state.borrow_mut();
+            s.stay_in_background = row.is_active();
+            s.hold = if row.is_active() {
+                s.window.application().map(|app| app.hold())
+            } else {
+                None
+            };
+            save_state(&s);
+        });
+    }
+    group.add(&stay);
     let grid_group = adw::PreferencesGroup::new();
     grid_group.set_title("Сетка стикеров");
     let columns = adw::SpinRow::with_range(3.0, 12.0, 1.0);
@@ -285,8 +823,8 @@ fn show_preferences(state: &Rc<RefCell<State>>) {
         let state = state.clone();
         size.connect_value_notify(move |row| {
             state.borrow_mut().thumbnail_size = row.value() as i32;
-            render(&state);
             save_state(&state.borrow());
+            reset_thumbnails(&state);
         });
     }
     grid_group.add(&columns);
@@ -314,9 +852,13 @@ fn show_preferences(state: &Rc<RefCell<State>>) {
 }
 
 fn apply_grid(state: &Rc<RefCell<State>>) {
-    let state = state.borrow();
-    state.flow.set_min_children_per_line(state.grid_columns);
-    state.flow.set_max_children_per_line(state.grid_columns);
+    // Changing columns can rebind tiles synchronously, so release the borrow first.
+    let (grid, columns) = {
+        let s = state.borrow();
+        (s.grid.clone(), s.grid_columns)
+    };
+    grid.set_min_columns(columns);
+    grid.set_max_columns(columns);
 }
 
 fn scan(state: &Rc<RefCell<State>>) {
@@ -332,9 +874,14 @@ fn scan(state: &Rc<RefCell<State>>) {
         if s.active != RECENT_GROUP && !s.groups.contains_key(&s.active) {
             s.active = "Все".into();
         }
+        // Files may have changed on disk: reload previews from the disk cache.
+        s.loader.clear();
+        s.textures.clear();
+        s.thumbnails_requested.clear();
     }
     render_tabs(state);
     render(state);
+    prewarm_thumbnails(state);
 }
 
 fn group_stickers(root: &Path) -> BTreeMap<String, Vec<PathBuf>> {
@@ -397,45 +944,6 @@ fn is_animated_format(path: &Path) -> bool {
     })
 }
 
-/// Static images are decoded once and persisted as small PNG previews. The key
-/// contains their metadata, so changing a sticker automatically invalidates its cache entry.
-fn cached_thumbnail(source: &Path, size: i32) -> PathBuf {
-    if is_animated_format(source) {
-        return source.to_path_buf();
-    }
-    let Ok(metadata) = fs::metadata(source) else {
-        return source.to_path_buf();
-    };
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|time| time.as_nanos())
-        .unwrap_or_default();
-    let key = format!("{}:{modified}:{}:{size}", source.display(), metadata.len());
-    let Some(digest) = glib::compute_checksum_for_data(glib::ChecksumType::Sha256, key.as_bytes())
-    else {
-        return source.to_path_buf();
-    };
-    let cache_dir = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .map(|base| base.join("mem-board/thumbnails"));
-    let Some(cache_dir) = cache_dir else {
-        return source.to_path_buf();
-    };
-    let cache_file = cache_dir.join(format!("{digest}.png"));
-    if cache_file.is_file() {
-        return cache_file;
-    }
-    if let Ok(pixbuf) = gdk_pixbuf::Pixbuf::from_file_at_scale(source, size * 2, size * 2, true) {
-        if fs::create_dir_all(&cache_dir).is_ok() && pixbuf.savev(&cache_file, "png", &[]).is_ok() {
-            return cache_file;
-        }
-    }
-    source.to_path_buf()
-}
-
 fn render_tabs(state: &Rc<RefCell<State>>) {
     let (tabs, groups, active) = {
         let s = state.borrow();
@@ -465,24 +973,25 @@ fn render_tabs(state: &Rc<RefCell<State>>) {
 }
 
 fn render(state: &Rc<RefCell<State>>) {
-    let (flow, stack, empty, count, window, active, shown, total, directory) = {
+    let (store, scroller, stack, empty, count, window, active, shown, total, directory) = {
         let s = state.borrow();
         let query = s.search.text().trim().to_lowercase();
-        let list = if s.active == RECENT_GROUP {
-            s.recent.clone()
+        let list: &[PathBuf] = if s.active == RECENT_GROUP {
+            &s.recent
         } else {
-            s.groups.get(&s.active).cloned().unwrap_or_default()
+            s.groups.get(&s.active).map_or(&[], Vec::as_slice)
         };
-        let shown: Vec<_> = list
+        let shown: Vec<gtk::StringObject> = list
             .iter()
             .filter(|p| {
                 p.file_stem()
                     .is_some_and(|n| n.to_string_lossy().to_lowercase().contains(&query))
             })
-            .cloned()
+            .map(|p| gtk::StringObject::new(&p.to_string_lossy()))
             .collect();
         (
-            s.flow.clone(),
+            s.store.clone(),
+            s.scroller.clone(),
             s.stack.clone(),
             s.empty.clone(),
             s.count.clone(),
@@ -493,15 +1002,11 @@ fn render(state: &Rc<RefCell<State>>) {
             s.directory.clone(),
         )
     };
-    while let Some(child) = flow.first_child() {
-        flow.remove(&child);
-    }
-    {
-        let mut s = state.borrow_mut();
-        s.animations.clear();
-        s.render_generation += 1;
-    }
     let visible_count = shown.len();
+    // Only list items change here; GTK binds tiles for the visible rows and
+    // fills them from the in-memory previews.
+    store.splice(0, store.n_items(), &shown);
+    scroller.vadjustment().set_value(0.0);
     if shown.is_empty() {
         if total > 0 {
             empty.set_title("Ничего не найдено");
@@ -516,7 +1021,6 @@ fn render(state: &Rc<RefCell<State>>) {
         stack.set_visible_child_name("empty");
     } else {
         stack.set_visible_child_name("stickers");
-        queue_sticker_buttons(state, shown);
     }
     let location = directory
         .as_ref()
@@ -532,102 +1036,6 @@ fn render(state: &Rc<RefCell<State>>) {
         .borrow()
         .clear_recent
         .set_visible(active == RECENT_GROUP);
-}
-
-/// Build a small batch per idle iteration. Opening a large folder no longer
-/// blocks GTK while every thumbnail and animated-image decoder is constructed.
-fn queue_sticker_buttons(state: &Rc<RefCell<State>>, shown: Vec<PathBuf>) {
-    let generation = state.borrow().render_generation;
-    let pending = Rc::new(RefCell::new(VecDeque::from(shown)));
-    let weak_state = Rc::downgrade(state);
-    glib::idle_add_local(move || {
-        let Some(state) = weak_state.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        if state.borrow().render_generation != generation {
-            return glib::ControlFlow::Break;
-        }
-        for _ in 0..1 {
-            let Some(path) = pending.borrow_mut().pop_front() else {
-                return glib::ControlFlow::Break;
-            };
-            let button = image_button(path, &state);
-            state.borrow().flow.insert(&button, -1);
-        }
-        glib::ControlFlow::Continue
-    });
-}
-
-fn image_button(path: PathBuf, state: &Rc<RefCell<State>>) -> gtk::Button {
-    let button = gtk::Button::new();
-    button.add_css_class("flat");
-    let label = path
-        .file_name()
-        .map_or_else(|| "стикер".into(), |n| n.to_string_lossy().into_owned());
-    button.set_tooltip_text(Some(&format!("{label}\nНажмите, чтобы скопировать")));
-    let thumbnail_size = state.borrow().thumbnail_size;
-    let picture = animated_picture(&path, state).unwrap_or_else(|| {
-        let picture = gtk::Picture::new();
-        picture.set_file(Some(&gio::File::for_path(cached_thumbnail(
-            &path,
-            thumbnail_size,
-        ))));
-        picture
-    });
-    picture.set_size_request(thumbnail_size, thumbnail_size);
-    picture.set_content_fit(gtk::ContentFit::Contain);
-    button.set_child(Some(&picture));
-    let state = state.clone();
-    button.connect_clicked(move |_| copy(&state, &path));
-    button
-}
-
-/// GDK textures are static. Decode GIF/WebP through GdkPixbuf and replace the
-/// paintable as frames advance, so stickers animate in the thumbnail grid too.
-#[allow(deprecated)] // GdkPixbuf is the GTK decoder that exposes animated image frames.
-fn animated_picture(path: &Path, state: &Rc<RefCell<State>>) -> Option<gtk::Picture> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    if extension != "gif" && extension != "webp" {
-        return None;
-    }
-    let animation = gdk_pixbuf::PixbufAnimation::from_file(path).ok()?;
-    let picture = gtk::Picture::new();
-    let iterator = animation.iter(None);
-    picture.set_paintable(Some(&gdk::Texture::for_pixbuf(&iterator.pixbuf())));
-
-    if animation.is_static_image() {
-        return Some(picture);
-    }
-
-    state.borrow_mut().animations.push(Animation {
-        picture: picture.downgrade(),
-        iterator,
-    });
-    Some(picture)
-}
-
-/// One clock advances all visible animations. This avoids one 30fps source for
-/// every GIF/WebP thumbnail, which was the main source of UI stutter.
-#[allow(deprecated)] // See animated_picture: Pixbuf provides the animated frames.
-fn start_animation_clock(state: &Rc<RefCell<State>>) {
-    let weak_state = Rc::downgrade(state);
-    glib::timeout_add_local(std::time::Duration::from_millis(33), move || {
-        let Some(state) = weak_state.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        state.borrow_mut().animations.retain_mut(|animation| {
-            let Some(picture) = animation.picture.upgrade() else {
-                return false;
-            };
-            if animation.iterator.advance(SystemTime::now()) {
-                picture.set_paintable(Some(&gdk::Texture::for_pixbuf(
-                    &animation.iterator.pixbuf(),
-                )));
-            }
-            true
-        });
-        glib::ControlFlow::Continue
-    });
 }
 
 fn copy(state: &Rc<RefCell<State>>, path: &Path) {
@@ -707,6 +1115,7 @@ fn save_state(state: &State) {
             thumbnail_size: state.thumbnail_size,
             centered_window: state.centered_window,
             active_group: Some(state.active.clone()),
+            stay_in_background: state.stay_in_background,
         }) {
             let _ = fs::write(path, text);
         }
