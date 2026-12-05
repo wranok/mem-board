@@ -23,6 +23,8 @@ const LOADER_THREADS: usize = 2;
 /// Memory for decoded GIF/WebP frames kept for quick tab switching while the
 /// window is open. They are released when it is hidden.
 const ANIMATION_CACHE_BYTES: usize = 96 * 1024 * 1024;
+/// Size of the right-click preview, in logical pixels.
+const PREVIEW_SIZE: i32 = 480;
 /// Longer animations are cut here, so a huge GIF cannot exhaust memory.
 const ANIMATION_MAX_FRAMES: usize = 300;
 const STYLE: &str = "
@@ -160,6 +162,13 @@ impl Loader {
         } else {
             queue.background.push_back(job);
         }
+        ready.notify_one();
+    }
+
+    /// Runs `job` before everything else queued, e.g. the preview the user just opened.
+    fn push_first(&self, job: Job) {
+        let (lock, ready) = &*self.shared;
+        lock.lock().unwrap().urgent.push_front(job);
         ready.notify_one();
     }
 
@@ -340,6 +349,14 @@ struct State {
     tick_scheduled: bool,
     rendered_group: String,
     reveal_generation: u64,
+    preview: Option<Preview>,
+}
+
+struct Preview {
+    path: PathBuf,
+    pixels: i32,
+    picture: glib::WeakRef<gtk::Picture>,
+    running: Option<Running>,
 }
 
 fn main() -> glib::ExitCode {
@@ -502,6 +519,7 @@ fn build_ui(app: &adw::Application) {
         tick_scheduled: false,
         rendered_group: String::new(),
         reveal_generation: 0,
+        preview: None,
     }));
     {
         let weak = Rc::downgrade(&state);
@@ -586,15 +604,36 @@ fn build_ui(app: &adw::Application) {
 }
 
 fn setup_factory(factory: &gtk::SignalListItemFactory, state: &Rc<RefCell<State>>) {
-    factory.connect_setup(|_, item| {
-        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
-            return;
-        };
-        let picture = gtk::Picture::new();
-        picture.set_content_fit(gtk::ContentFit::Contain);
-        picture.set_can_shrink(true);
-        item.set_child(Some(&picture));
-    });
+    {
+        let state = state.clone();
+        factory.connect_setup(move |_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let picture = gtk::Picture::new();
+            picture.set_content_fit(gtk::ContentFit::Contain);
+            picture.set_can_shrink(true);
+            // Right click opens the sticker in a large preview.
+            let right_click = gtk::GestureClick::builder()
+                .button(gdk::BUTTON_SECONDARY)
+                .build();
+            let weak_item = item.downgrade();
+            let state = state.clone();
+            right_click.connect_pressed(move |gesture, _, _, _| {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                let path = weak_item
+                    .upgrade()
+                    .and_then(|item| item.item())
+                    .and_downcast::<gtk::StringObject>()
+                    .map(|item| PathBuf::from(item.string().as_str()));
+                if let Some(path) = path {
+                    show_preview(&state, path);
+                }
+            });
+            picture.add_controller(right_click);
+            item.set_child(Some(&picture));
+        });
+    }
     {
         let state = state.clone();
         factory.connect_bind(move |_, item| {
@@ -713,6 +752,29 @@ fn handle_loaded(state: &Rc<RefCell<State>>, loaded: Loaded) {
             s.textures.insert(path, texture);
         }
         Loaded::Animation(path, pixels, frames) => {
+            if let Some(frames) = &frames {
+                let mut s = state.borrow_mut();
+                if let Some(preview) = s
+                    .preview
+                    .as_mut()
+                    .filter(|preview| preview.path == path && preview.pixels == pixels)
+                {
+                    if let Some(picture) = preview.picture.upgrade() {
+                        picture.set_paintable(Some(&frames.frames[0].0));
+                    }
+                    preview.running = Some(Running {
+                        frames: Rc::new(Frames {
+                            frames: frames.frames.clone(),
+                            bytes: frames.bytes,
+                        }),
+                        index: 0,
+                        next_change: std::time::Instant::now() + frames.frames[0].1,
+                    });
+                    drop(s);
+                    ensure_animation_tick(state);
+                    return;
+                }
+            }
             {
                 let mut s = state.borrow_mut();
                 if !s.animations_requested.remove(&path)
@@ -757,7 +819,14 @@ fn handle_loaded(state: &Rc<RefCell<State>>, loaded: Loaded) {
 fn ensure_animation_tick(state: &Rc<RefCell<State>>) {
     let delay = {
         let mut s = state.borrow_mut();
-        if s.tick_scheduled || s.animations.is_empty() || !s.window.is_visible() {
+        let preview_running = s
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.running.is_some());
+        if s.tick_scheduled
+            || (s.animations.is_empty() && !preview_running)
+            || !s.window.is_visible()
+        {
             return;
         }
         s.tick_scheduled = true;
@@ -778,6 +847,7 @@ fn next_frame_delay(state: &State) -> Duration {
     state
         .animations
         .values()
+        .chain(state.preview.iter().filter_map(|preview| preview.running.as_ref()))
         .map(|running| running.next_change.saturating_duration_since(now))
         .min()
         .unwrap_or(Duration::from_millis(100))
@@ -797,20 +867,109 @@ fn advance_animations(state: &Rc<RefCell<State>>) {
         let Some(picture) = bound.get(path).and_then(|weak| weak.upgrade()) else {
             return false;
         };
-        let start = running.index;
-        while running.next_change <= now {
-            running.index = (running.index + 1) % running.frames.frames.len();
-            running.next_change += running.frames.frames[running.index].1;
-            // After a long stall, resynchronise instead of replaying every frame.
-            if now.duration_since(running.next_change) > Duration::from_secs(1) {
-                running.next_change = now;
-            }
-        }
-        if running.index != start {
-            picture.set_paintable(Some(&running.frames.frames[running.index].0));
-        }
+        step_animation(running, &picture, now);
         true
     });
+    if let Some(preview) = &mut s.preview {
+        if let (Some(running), Some(picture)) = (&mut preview.running, preview.picture.upgrade()) {
+            step_animation(running, &picture, now);
+        }
+    }
+}
+
+fn step_animation(running: &mut Running, picture: &gtk::Picture, now: std::time::Instant) {
+    let start = running.index;
+    while running.next_change <= now {
+        running.index = (running.index + 1) % running.frames.frames.len();
+        running.next_change += running.frames.frames[running.index].1;
+        // After a long stall, resynchronise instead of replaying every frame.
+        if now.duration_since(running.next_change) > Duration::from_secs(1) {
+            running.next_change = now;
+        }
+    }
+    if running.index != start {
+        picture.set_paintable(Some(&running.frames.frames[running.index].0));
+    }
+}
+
+/// Opens a sticker large, animated if it is a GIF/WebP. Clicking it, or the
+/// copy button, copies it like a click in the grid.
+fn show_preview(state: &Rc<RefCell<State>>, path: PathBuf) {
+    let (window, placeholder, pixels) = {
+        let s = state.borrow();
+        let pixels = PREVIEW_SIZE * s.window.scale_factor().max(1);
+        (s.window.clone(), s.textures.get(&path).cloned(), pixels)
+    };
+    let name = path
+        .file_name()
+        .map_or_else(|| "Стикер".into(), |n| n.to_string_lossy().into_owned());
+    let picture = gtk::Picture::new();
+    picture.set_content_fit(gtk::ContentFit::Contain);
+    picture.set_size_request(PREVIEW_SIZE, PREVIEW_SIZE);
+    picture.set_margin_start(12);
+    picture.set_margin_end(12);
+    picture.set_margin_bottom(12);
+    picture.set_tooltip_text(Some("Нажмите, чтобы скопировать"));
+    // Static images are decoded right away at full quality; animations show
+    // their cached first frame until the large frames are ready.
+    let still = if is_animated_format(&path) {
+        None
+    } else {
+        gdk::Texture::from_filename(&path).ok().or_else(|| {
+            #[allow(deprecated)]
+            decode_preview(&path, pixels).map(|pixbuf| gdk::Texture::for_pixbuf(&pixbuf))
+        })
+    };
+    picture.set_paintable(still.as_ref().or(placeholder.as_ref()));
+
+    let dialog = adw::Dialog::new();
+    dialog.set_title(&name);
+    let toolbar = adw::ToolbarView::new();
+    let header = adw::HeaderBar::new();
+    let copy_button = gtk::Button::with_label("Копировать");
+    copy_button.add_css_class("suggested-action");
+    header.pack_start(&copy_button);
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&picture));
+    dialog.set_child(Some(&toolbar));
+    {
+        let state = state.clone();
+        let path = path.clone();
+        let dialog = dialog.downgrade();
+        copy_button.connect_clicked(move |_| {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
+            copy(&state, &path);
+        });
+    }
+    {
+        let click = gtk::GestureClick::new();
+        let copy_button = copy_button.downgrade();
+        click.connect_released(move |_, _, _, _| {
+            if let Some(button) = copy_button.upgrade() {
+                button.emit_clicked();
+            }
+        });
+        picture.add_controller(click);
+    }
+    {
+        let state = state.clone();
+        dialog.connect_closed(move |_| state.borrow_mut().preview = None);
+    }
+    {
+        let mut s = state.borrow_mut();
+        s.preview = Some(Preview {
+            path: path.clone(),
+            pixels,
+            picture: picture.downgrade(),
+            running: None,
+        });
+        if is_animated_format(&path) {
+            s.loader.push_first(Job::Animation(path, pixels));
+        }
+    }
+    dialog.present(Some(&window));
 }
 
 /// A hidden window keeps only its static previews: animations are released and
