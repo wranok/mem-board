@@ -79,7 +79,8 @@ fn default_true() -> bool {
 
 enum Job {
     Thumbnail(PathBuf, i32),
-    Animation(PathBuf, i32),
+    /// Path, pixel size, and whether small animations are enlarged (preview).
+    Animation(PathBuf, i32, bool),
 }
 
 enum Loaded {
@@ -194,8 +195,8 @@ fn run_job(job: Job) -> Loaded {
             let texture = load_thumbnail(&path, pixels);
             Loaded::Thumbnail(path, pixels, texture)
         }
-        Job::Animation(path, pixels) => {
-            let frames = decode_animation(&path, pixels);
+        Job::Animation(path, pixels, enlarge) => {
+            let frames = decode_animation(&path, pixels, enlarge);
             Loaded::Animation(path, pixels, frames)
         }
     }
@@ -220,7 +221,7 @@ fn load_thumbnail(source: &Path, pixels: i32) -> Option<gdk::Texture> {
     Some(gdk::Texture::for_pixbuf(&pixbuf))
 }
 
-fn decode_animation(source: &Path, pixels: i32) -> Option<Frames> {
+fn decode_animation(source: &Path, pixels: i32, enlarge: bool) -> Option<Frames> {
     use image::AnimationDecoder;
     let reader = std::io::BufReader::new(fs::File::open(source).ok()?);
     let extension = source.extension()?.to_str()?.to_ascii_lowercase();
@@ -245,31 +246,62 @@ fn decode_animation(source: &Path, pixels: i32) -> Option<Frames> {
         if delay < Duration::from_millis(20) {
             delay = Duration::from_millis(100);
         }
-        let buffer = frame.into_buffer();
-        let (width, height) = buffer.dimensions();
-        let scale = (pixels as f64 / width.max(1) as f64).min(pixels as f64 / height.max(1) as f64);
-        let buffer = if scale < 1.0 {
-            image::imageops::resize(
-                &buffer,
-                ((width as f64 * scale).round() as u32).max(1),
-                ((height as f64 * scale).round() as u32).max(1),
-                image::imageops::FilterType::Triangle,
-            )
-        } else {
-            buffer
-        };
-        let (width, height) = buffer.dimensions();
-        let texture = gdk::MemoryTexture::new(
-            width as i32,
-            height as i32,
-            gdk::MemoryFormat::R8g8b8a8,
-            &glib::Bytes::from_owned(buffer.into_raw()),
-            width as usize * 4,
-        );
-        result.bytes += width as usize * height as usize * 4;
-        result.frames.push((texture.upcast(), delay));
+        let (texture, bytes) = frame_texture(frame.into_buffer(), pixels, enlarge);
+        result.bytes += bytes;
+        result.frames.push((texture, delay));
     }
     (result.frames.len() > 1).then_some(result)
+}
+
+/// Scales a decoded frame to fit in `pixels` with a sharp filter, so GTK
+/// draws it 1:1 instead of resampling it with a cheap one. Grid frames are
+/// only ever shrunk; the large preview also enlarges small stickers.
+fn frame_texture(buffer: image::RgbaImage, pixels: i32, enlarge: bool) -> (gdk::Texture, usize) {
+    let (width, height) = buffer.dimensions();
+    let scale = (pixels as f64 / width.max(1) as f64).min(pixels as f64 / height.max(1) as f64);
+    let buffer = if scale < 1.0 || (enlarge && scale > 1.0) {
+        image::imageops::resize(
+            &buffer,
+            ((width as f64 * scale).round() as u32).max(1),
+            ((height as f64 * scale).round() as u32).max(1),
+            image::imageops::FilterType::CatmullRom,
+        )
+    } else {
+        buffer
+    };
+    let (width, height) = buffer.dimensions();
+    let texture = gdk::MemoryTexture::new(
+        width as i32,
+        height as i32,
+        gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_owned(buffer.into_raw()),
+        width as usize * 4,
+    );
+    (texture.upcast(), width as usize * height as usize * 4)
+}
+
+/// A sticker (the first frame of a GIF/WebP) decoded for the large preview.
+/// Decoding a single frame is quick, so the preview never starts from a
+/// blurry, upscaled grid tile.
+fn preview_still(source: &Path, pixels: i32) -> Option<gdk::Texture> {
+    use image::AnimationDecoder;
+    let extension = source.extension()?.to_str()?.to_ascii_lowercase();
+    if extension != "gif" && extension != "webp" {
+        let image = image::open(source).ok()?.into_rgba8();
+        return Some(frame_texture(image, pixels, true).0);
+    }
+    let reader = std::io::BufReader::new(fs::File::open(source).ok()?);
+    let frame = if extension == "gif" {
+        image::codecs::gif::GifDecoder::new(reader).ok()?.into_frames().next()?.ok()?.into_buffer()
+    } else {
+        let decoder = image::codecs::webp::WebPDecoder::new(reader).ok()?;
+        if decoder.has_animation() {
+            decoder.into_frames().next()?.ok()?.into_buffer()
+        } else {
+            image::DynamicImage::from_decoder(decoder).ok()?.into_rgba8()
+        }
+    };
+    Some(frame_texture(frame, pixels, true).0)
 }
 
 /// Decodes a preview that fits in `pixels`. For animated GIFs gdk-pixbuf's
@@ -715,7 +747,7 @@ fn animate_tile(state: &Rc<RefCell<State>>, path: PathBuf) {
     let Some(frames) = s.animation_cache.get(&path).cloned() else {
         if s.animations_requested.insert(path.clone()) {
             let pixels = s.thumbnail_pixels;
-            s.loader.push(Job::Animation(path, pixels), true);
+            s.loader.push(Job::Animation(path, pixels, false), true);
         }
         return;
     };
@@ -910,16 +942,13 @@ fn show_preview(state: &Rc<RefCell<State>>, path: PathBuf) {
     picture.set_margin_end(12);
     picture.set_margin_bottom(12);
     picture.set_tooltip_text(Some("Нажмите, чтобы скопировать"));
-    // Static images are decoded right away at full quality; animations show
-    // their cached first frame until the large frames are ready.
-    let still = if is_animated_format(&path) {
-        None
-    } else {
-        gdk::Texture::from_filename(&path).ok().or_else(|| {
-            #[allow(deprecated)]
-            decode_preview(&path, pixels).map(|pixbuf| gdk::Texture::for_pixbuf(&pixbuf))
-        })
-    };
+    // Everything is decoded at exactly the preview's pixel size, so GTK does
+    // not resample it. Animations start from their first frame at full quality
+    // while the remaining frames are decoded.
+    let still = preview_still(&path, pixels).or_else(|| {
+        #[allow(deprecated)]
+        decode_preview(&path, pixels).map(|pixbuf| gdk::Texture::for_pixbuf(&pixbuf))
+    });
     picture.set_paintable(still.as_ref().or(placeholder.as_ref()));
 
     let dialog = adw::Dialog::new();
@@ -966,7 +995,7 @@ fn show_preview(state: &Rc<RefCell<State>>, path: PathBuf) {
             running: None,
         });
         if is_animated_format(&path) {
-            s.loader.push_first(Job::Animation(path, pixels));
+            s.loader.push_first(Job::Animation(path, pixels, true));
         }
     }
     dialog.present(Some(&window));
