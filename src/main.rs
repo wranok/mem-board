@@ -91,7 +91,11 @@ unsafe impl Send for SendAnimation {}
 
 #[derive(Default)]
 struct Queue {
+    /// Previews of tiles on screen: always decoded first.
     urgent: VecDeque<Job>,
+    /// Full GIF/WebP animations, which can take long to decode: they must
+    /// never hold back a static preview.
+    animations: VecDeque<Job>,
     background: VecDeque<Job>,
 }
 
@@ -120,6 +124,7 @@ impl Loader {
                                 if let Some(job) = queue
                                     .urgent
                                     .pop_front()
+                                    .or_else(|| queue.animations.pop_front())
                                     .or_else(|| queue.background.pop_front())
                                 {
                                     break job;
@@ -139,7 +144,9 @@ impl Loader {
     fn push(&self, job: Job, urgent: bool) {
         let (lock, ready) = &*self.shared;
         let mut queue = lock.lock().unwrap();
-        if urgent {
+        if matches!(job, Job::Animation(_)) {
+            queue.animations.push_back(job);
+        } else if urgent {
             queue.urgent.push_back(job);
         } else {
             queue.background.push_back(job);
@@ -150,6 +157,7 @@ impl Loader {
     fn clear(&self) {
         let mut queue = self.shared.0.lock().unwrap();
         queue.urgent.clear();
+        queue.animations.clear();
         queue.background.clear();
     }
 }
@@ -183,9 +191,7 @@ fn load_thumbnail(source: &Path, pixels: i32) -> Option<gdk::Texture> {
         if let Ok(texture) = gdk::Texture::from_filename(&cache_file) {
             return Some(texture);
         }
-        // For GIF/WebP this decodes only the first frame.
-        let pixbuf =
-            gdk_pixbuf::Pixbuf::from_file_at_scale(source, pixels, pixels, true).ok()?;
+        let pixbuf = decode_preview(source, pixels)?;
         if let Some(parent) = cache_file.parent() {
             if fs::create_dir_all(parent).is_ok() {
                 let _ = pixbuf.savev(&cache_file, "png", &[]);
@@ -194,9 +200,28 @@ fn load_thumbnail(source: &Path, pixels: i32) -> Option<gdk::Texture> {
         #[allow(deprecated)]
         return Some(gdk::Texture::for_pixbuf(&pixbuf));
     }
-    let pixbuf = gdk_pixbuf::Pixbuf::from_file_at_scale(source, pixels, pixels, true).ok()?;
+    let pixbuf = decode_preview(source, pixels)?;
     #[allow(deprecated)]
     Some(gdk::Texture::for_pixbuf(&pixbuf))
+}
+
+/// Decodes a preview that fits in `pixels`. For animated GIFs gdk-pixbuf's
+/// scaled loader fails with "Not all frames of the GIF image were loaded", so
+/// those fall back to the animation's first frame, scaled here.
+fn decode_preview(source: &Path, pixels: i32) -> Option<gdk_pixbuf::Pixbuf> {
+    if let Ok(pixbuf) = gdk_pixbuf::Pixbuf::from_file_at_scale(source, pixels, pixels, true) {
+        return Some(pixbuf);
+    }
+    let frame = gdk_pixbuf::PixbufAnimation::from_file(source)
+        .ok()?
+        .static_image()?;
+    let (width, height) = (frame.width().max(1), frame.height().max(1));
+    let scale = (pixels as f64 / width as f64).min(pixels as f64 / height as f64);
+    frame.scale_simple(
+        ((width as f64 * scale).round() as i32).max(1),
+        ((height as f64 * scale).round() as i32).max(1),
+        gdk_pixbuf::InterpType::Bilinear,
+    )
 }
 
 /// Previews (the first frame for GIF/WebP) are persisted as small PNG files.
@@ -542,10 +567,19 @@ fn bind_tile(state: &Rc<RefCell<State>>, path: PathBuf, picture: &gtk::Picture) 
     match s.textures.get(&path) {
         Some(texture) => picture.set_paintable(Some(texture)),
         None => {
-            picture.set_paintable(None::<&gdk::Paintable>);
+            // A preview already in the disk cache is a small PNG: reading it
+            // here is cheaper than showing an empty tile for a frame.
             let pixels = s.thumbnail_pixels;
-            s.thumbnails_requested.insert(path.clone());
-            s.loader.push(Job::Thumbnail(path.clone(), pixels), true);
+            if let Some(texture) = thumbnail_cache_path(&path, pixels)
+                .and_then(|file| gdk::Texture::from_filename(file).ok())
+            {
+                picture.set_paintable(Some(&texture));
+                s.textures.insert(path.clone(), texture);
+            } else {
+                picture.set_paintable(None::<&gdk::Paintable>);
+                s.thumbnails_requested.insert(path.clone());
+                s.loader.push(Job::Thumbnail(path.clone(), pixels), true);
+            }
         }
     }
     s.bound.insert(path.clone(), picture.downgrade());
