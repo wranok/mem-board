@@ -23,6 +23,8 @@ const LOADER_THREADS: usize = 2;
 /// Memory for decoded GIF/WebP frames kept for quick tab switching while the
 /// window is open. They are released when it is hidden.
 const ANIMATION_CACHE_BYTES: usize = 96 * 1024 * 1024;
+/// Size of the floating window in compact mode, in logical pixels.
+const COMPACT_SIZE: (i32, i32) = (1100, 700);
 /// Size of the right-click preview, in logical pixels.
 const PREVIEW_SIZE: i32 = 480;
 /// Longer animations are cut here, so a huge GIF cannot exhaust memory.
@@ -420,18 +422,12 @@ fn build_ui(app: &adw::Application) {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
     }
-    let (window_width, window_height) = if settings.centered_window {
-        (600, 440)
-    } else {
-        (760, 560)
-    };
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Mem Board")
-        .default_width(window_width)
-        .default_height(window_height)
         .build();
     window.set_size_request(460, 360);
+    apply_window_mode(&window, settings.centered_window);
     let toolbar = adw::ToolbarView::new();
     let header = adw::HeaderBar::new();
     toolbar.add_top_bar(&header);
@@ -1189,13 +1185,14 @@ fn show_preferences(state: &Rc<RefCell<State>>) {
     grid_group.add(&size);
     let centered = adw::SwitchRow::builder()
         .title("Открывать компактным окном")
-        .subtitle("Окно запускается неразвёрнутым; его положение выбирает система")
+        .subtitle("Окно фиксированного размера: в niri и других тайловых менеджерах открывается плавающим поверх остальных")
         .build();
     centered.set_active(state.borrow().centered_window);
     {
         let state = state.clone();
         centered.connect_active_notify(move |row| {
             state.borrow_mut().centered_window = row.is_active();
+            apply_window_mode(&state.borrow().window, row.is_active());
             save_state(&state.borrow());
         });
     }
@@ -1207,6 +1204,16 @@ fn show_preferences(state: &Rc<RefCell<State>>) {
     page.add(&window_group);
     dialog.add(&page);
     dialog.present(Some(&state.borrow().window));
+}
+
+/// Compact mode makes the window fixed-size. Tiling compositors such as niri
+/// open fixed-size windows (minimum size == maximum size) as floating, centred
+/// on top of the other windows, like a picker; regular mode tiles normally.
+/// A change applies the next time the window is shown.
+fn apply_window_mode(window: &adw::ApplicationWindow, compact: bool) {
+    let (width, height) = if compact { COMPACT_SIZE } else { (760, 560) };
+    window.set_default_size(width, height);
+    window.set_resizable(!compact);
 }
 
 fn apply_grid(state: &Rc<RefCell<State>>) {
