@@ -20,8 +20,11 @@ const DEFAULT_THUMBNAIL_SIZE: i32 = 96;
 /// Decoding runs on this many low-priority threads, so a large folder never
 /// takes over every CPU core.
 const LOADER_THREADS: usize = 2;
-/// Decoded GIF/WebP animations kept for quick tab switching while the window is open.
-const ANIMATION_CACHE_LIMIT: usize = 48;
+/// Memory for decoded GIF/WebP frames kept for quick tab switching while the
+/// window is open. They are released when it is hidden.
+const ANIMATION_CACHE_BYTES: usize = 96 * 1024 * 1024;
+/// Longer animations are cut here, so a huge GIF cannot exhaust memory.
+const ANIMATION_MAX_FRAMES: usize = 300;
 const STYLE: &str = "
 gridview.stickers { background: none; }
 gridview.stickers > child { padding: 6px; border-radius: 12px; }
@@ -74,20 +77,26 @@ fn default_true() -> bool {
 
 enum Job {
     Thumbnail(PathBuf, i32),
-    Animation(PathBuf),
+    Animation(PathBuf, i32),
 }
 
 enum Loaded {
     Thumbnail(PathBuf, i32, Option<gdk::Texture>),
-    Animation(PathBuf, Option<SendAnimation>),
+    Animation(PathBuf, i32, Option<Frames>),
 }
 
-/// A freshly decoded animation handed from a loader thread to the GTK thread.
-struct SendAnimation(gdk_pixbuf::PixbufAnimation);
-// SAFETY: the animation is created on a loader thread and is never touched
-// there again after it is sent; from then on only the GTK thread uses it.
-// GObject reference counting is atomic, so moving ownership is sound.
-unsafe impl Send for SendAnimation {}
+/// Frames of an animation, already scaled to the tile size on a loader thread,
+/// so the GTK thread only swaps textures while animating.
+struct Frames {
+    frames: Vec<(gdk::Texture, Duration)>,
+    bytes: usize,
+}
+
+struct Running {
+    frames: Rc<Frames>,
+    index: usize,
+    next_change: std::time::Instant,
+}
 
 #[derive(Default)]
 struct Queue {
@@ -144,7 +153,7 @@ impl Loader {
     fn push(&self, job: Job, urgent: bool) {
         let (lock, ready) = &*self.shared;
         let mut queue = lock.lock().unwrap();
-        if matches!(job, Job::Animation(_)) {
+        if matches!(job, Job::Animation(..)) {
             queue.animations.push_back(job);
         } else if urgent {
             queue.urgent.push_back(job);
@@ -176,12 +185,9 @@ fn run_job(job: Job) -> Loaded {
             let texture = load_thumbnail(&path, pixels);
             Loaded::Thumbnail(path, pixels, texture)
         }
-        Job::Animation(path) => {
-            let animation = gdk_pixbuf::PixbufAnimation::from_file(&path)
-                .ok()
-                .filter(|animation| !animation.is_static_image())
-                .map(SendAnimation);
-            Loaded::Animation(path, animation)
+        Job::Animation(path, pixels) => {
+            let frames = decode_animation(&path, pixels);
+            Loaded::Animation(path, pixels, frames)
         }
     }
 }
@@ -203,6 +209,58 @@ fn load_thumbnail(source: &Path, pixels: i32) -> Option<gdk::Texture> {
     let pixbuf = decode_preview(source, pixels)?;
     #[allow(deprecated)]
     Some(gdk::Texture::for_pixbuf(&pixbuf))
+}
+
+fn decode_animation(source: &Path, pixels: i32) -> Option<Frames> {
+    use image::AnimationDecoder;
+    let reader = std::io::BufReader::new(fs::File::open(source).ok()?);
+    let extension = source.extension()?.to_str()?.to_ascii_lowercase();
+    let frames = if extension == "gif" {
+        image::codecs::gif::GifDecoder::new(reader).ok()?.into_frames()
+    } else {
+        let decoder = image::codecs::webp::WebPDecoder::new(reader).ok()?;
+        if !decoder.has_animation() {
+            return None;
+        }
+        decoder.into_frames()
+    };
+    let mut result = Frames {
+        frames: Vec::new(),
+        bytes: 0,
+    };
+    for frame in frames.take(ANIMATION_MAX_FRAMES) {
+        let frame = frame.ok()?;
+        let (numerator, denominator) = frame.delay().numer_denom_ms();
+        let mut delay = Duration::from_millis(u64::from(numerator / denominator.max(1)));
+        // Browsers play delays this short at 10 fps; so do Telegram and GTK.
+        if delay < Duration::from_millis(20) {
+            delay = Duration::from_millis(100);
+        }
+        let buffer = frame.into_buffer();
+        let (width, height) = buffer.dimensions();
+        let scale = (pixels as f64 / width.max(1) as f64).min(pixels as f64 / height.max(1) as f64);
+        let buffer = if scale < 1.0 {
+            image::imageops::resize(
+                &buffer,
+                ((width as f64 * scale).round() as u32).max(1),
+                ((height as f64 * scale).round() as u32).max(1),
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            buffer
+        };
+        let (width, height) = buffer.dimensions();
+        let texture = gdk::MemoryTexture::new(
+            width as i32,
+            height as i32,
+            gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_owned(buffer.into_raw()),
+            width as usize * 4,
+        );
+        result.bytes += width as usize * height as usize * 4;
+        result.frames.push((texture.upcast(), delay));
+    }
+    (result.frames.len() > 1).then_some(result)
 }
 
 /// Decodes a preview that fits in `pixels`. For animated GIFs gdk-pixbuf's
@@ -274,11 +332,14 @@ struct State {
     thumbnails_requested: HashSet<PathBuf>,
     /// Tiles GTK has currently bound: roughly what is on screen.
     bound: HashMap<PathBuf, glib::WeakRef<gtk::Picture>>,
-    animations: HashMap<PathBuf, gdk_pixbuf::PixbufAnimationIter>,
-    animation_cache: HashMap<PathBuf, gdk_pixbuf::PixbufAnimation>,
+    animations: HashMap<PathBuf, Running>,
+    animation_cache: HashMap<PathBuf, Rc<Frames>>,
+    animation_bytes: usize,
     animation_order: VecDeque<PathBuf>,
     animations_requested: HashSet<PathBuf>,
     tick_scheduled: bool,
+    rendered_group: String,
+    reveal_generation: u64,
 }
 
 fn main() -> glib::ExitCode {
@@ -435,9 +496,12 @@ fn build_ui(app: &adw::Application) {
         bound: HashMap::new(),
         animations: HashMap::new(),
         animation_cache: HashMap::new(),
+        animation_bytes: 0,
         animation_order: VecDeque::new(),
         animations_requested: HashSet::new(),
         tick_scheduled: false,
+        rendered_group: String::new(),
+        reveal_generation: 0,
     }));
     {
         let weak = Rc::downgrade(&state);
@@ -609,19 +673,26 @@ fn animate_tile(state: &Rc<RefCell<State>>, path: PathBuf) {
     if s.animations.contains_key(&path) {
         return;
     }
-    let Some(animation) = s.animation_cache.get(&path).cloned() else {
+    let Some(frames) = s.animation_cache.get(&path).cloned() else {
         if s.animations_requested.insert(path.clone()) {
-            s.loader.push(Job::Animation(path), true);
+            let pixels = s.thumbnail_pixels;
+            s.loader.push(Job::Animation(path, pixels), true);
         }
         return;
     };
     let Some(picture) = s.bound.get(&path).and_then(|weak| weak.upgrade()) else {
         return;
     };
-    let iterator = animation.iter(None);
-    #[allow(deprecated)]
-    picture.set_paintable(Some(&gdk::Texture::for_pixbuf(&iterator.pixbuf())));
-    s.animations.insert(path, iterator);
+    picture.set_paintable(Some(&frames.frames[0].0));
+    let next_change = std::time::Instant::now() + frames.frames[0].1;
+    s.animations.insert(
+        path,
+        Running {
+            frames,
+            index: 0,
+            next_change,
+        },
+    );
     drop(s);
     ensure_animation_tick(state);
 }
@@ -641,21 +712,35 @@ fn handle_loaded(state: &Rc<RefCell<State>>, loaded: Loaded) {
             }
             s.textures.insert(path, texture);
         }
-        Loaded::Animation(path, animation) => {
+        Loaded::Animation(path, pixels, frames) => {
             {
                 let mut s = state.borrow_mut();
-                if !s.animations_requested.remove(&path) || !s.window.is_visible() {
+                if !s.animations_requested.remove(&path)
+                    || !s.window.is_visible()
+                    || pixels != s.thumbnail_pixels
+                {
                     return;
                 }
-                let Some(SendAnimation(animation)) = animation else {
+                let Some(frames) = frames else {
                     return;
                 };
-                s.animation_cache.insert(path.clone(), animation);
+                s.animation_bytes += frames.bytes;
+                s.animation_cache.insert(path.clone(), Rc::new(frames));
                 s.animation_order.retain(|cached| cached != &path);
                 s.animation_order.push_back(path.clone());
-                while s.animation_order.len() > ANIMATION_CACHE_LIMIT {
-                    if let Some(oldest) = s.animation_order.pop_front() {
-                        s.animation_cache.remove(&oldest);
+                // Evict the oldest animations that are not on screen.
+                while s.animation_bytes > ANIMATION_CACHE_BYTES {
+                    let Some(position) = s
+                        .animation_order
+                        .iter()
+                        .position(|cached| !s.animations.contains_key(cached) && cached != &path)
+                    else {
+                        break;
+                    };
+                    if let Some(oldest) = s.animation_order.remove(position) {
+                        if let Some(frames) = s.animation_cache.remove(&oldest) {
+                            s.animation_bytes -= frames.bytes;
+                        }
                     }
                 }
                 if !s.bound.contains_key(&path) {
@@ -689,29 +774,40 @@ fn ensure_animation_tick(state: &Rc<RefCell<State>>) {
 }
 
 fn next_frame_delay(state: &State) -> Duration {
+    let now = std::time::Instant::now();
     state
         .animations
         .values()
-        .filter_map(|iterator| iterator.delay_time())
+        .map(|running| running.next_change.saturating_duration_since(now))
         .min()
         .unwrap_or(Duration::from_millis(100))
-        .clamp(Duration::from_millis(20), Duration::from_secs(1))
+        .clamp(Duration::from_millis(10), Duration::from_secs(1))
 }
 
+/// Advancing only swaps prepared textures, so animating costs the GTK thread
+/// almost nothing.
 fn advance_animations(state: &Rc<RefCell<State>>) {
     let s = &mut *state.borrow_mut();
     if !s.window.is_visible() {
         return;
     }
-    let now = SystemTime::now();
+    let now = std::time::Instant::now();
     let bound = &s.bound;
-    s.animations.retain(|path, iterator| {
+    s.animations.retain(|path, running| {
         let Some(picture) = bound.get(path).and_then(|weak| weak.upgrade()) else {
             return false;
         };
-        if iterator.advance(now) {
-            #[allow(deprecated)]
-            picture.set_paintable(Some(&gdk::Texture::for_pixbuf(&iterator.pixbuf())));
+        let start = running.index;
+        while running.next_change <= now {
+            running.index = (running.index + 1) % running.frames.frames.len();
+            running.next_change += running.frames.frames[running.index].1;
+            // After a long stall, resynchronise instead of replaying every frame.
+            if now.duration_since(running.next_change) > Duration::from_secs(1) {
+                running.next_change = now;
+            }
+        }
+        if running.index != start {
+            picture.set_paintable(Some(&running.frames.frames[running.index].0));
         }
         true
     });
@@ -736,6 +832,7 @@ fn window_visibility_changed(state: &Rc<RefCell<State>>, window: &adw::Applicati
         s.animations.clear();
         s.animation_cache.clear();
         s.animation_order.clear();
+        s.animation_bytes = 0;
         s.animations_requested.clear();
         let s = &*s;
         for (path, weak) in &s.bound {
@@ -744,6 +841,40 @@ fn window_visibility_changed(state: &Rc<RefCell<State>>, window: &adw::Applicati
             }
         }
     }
+}
+
+/// Keeps the grid invisible until every tile on screen has its picture, then
+/// shows them all in the same frame instead of one by one. Previews already in
+/// memory or the disk cache are ready at once; only a sticker never opened
+/// before needs decoding, and after a short limit the grid is shown anyway.
+fn reveal_when_ready(state: &Rc<RefCell<State>>) {
+    let (grid, generation) = {
+        let mut s = state.borrow_mut();
+        s.reveal_generation += 1;
+        (s.grid.clone(), s.reveal_generation)
+    };
+    grid.set_opacity(0.0);
+    let started = std::time::Instant::now();
+    let weak = Rc::downgrade(state);
+    grid.add_tick_callback(move |grid, _| {
+        let Some(state) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        if state.borrow().reveal_generation != generation {
+            return glib::ControlFlow::Break;
+        }
+        let ready = state.borrow().bound.values().all(|weak| {
+            weak.upgrade()
+                .is_none_or(|picture| picture.paintable().is_some())
+        });
+        let has_tiles = !state.borrow().bound.is_empty();
+        if (ready && has_tiles) || started.elapsed() > Duration::from_millis(1500) {
+            grid.set_opacity(1.0);
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
 }
 
 /// Queue previews for every sticker in the folder, active tab first, so that
@@ -769,6 +900,11 @@ fn reset_thumbnails(state: &Rc<RefCell<State>>) {
             return;
         }
         s.thumbnail_pixels = pixels;
+        s.animations.clear();
+        s.animation_cache.clear();
+        s.animation_order.clear();
+        s.animation_bytes = 0;
+        s.animations_requested.clear();
         s.loader.clear();
         s.textures.clear();
         s.thumbnails_requested.clear();
@@ -1039,8 +1175,15 @@ fn render(state: &Rc<RefCell<State>>) {
     let visible_count = shown.len();
     // Only list items change here; GTK binds tiles for the visible rows and
     // fills them from the in-memory previews.
+    // Opening the window or another tab shows the grid only once it is complete.
+    // Typing a search updates it in place, so it does not blink.
+    let new_view = store.n_items() == 0 || state.borrow().rendered_group != active;
+    state.borrow_mut().rendered_group = active.clone();
     store.splice(0, store.n_items(), &shown);
     scroller.vadjustment().set_value(0.0);
+    if new_view {
+        reveal_when_ready(state);
+    }
     if shown.is_empty() {
         if total > 0 {
             empty.set_title("Ничего не найдено");
