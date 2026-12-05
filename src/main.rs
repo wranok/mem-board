@@ -42,6 +42,8 @@ struct Settings {
     recent_stickers: Vec<PathBuf>,
     #[serde(default)]
     close_on_copy: bool,
+    #[serde(default)]
+    auto_paste: bool,
     #[serde(default = "default_columns")]
     grid_columns: u32,
     #[serde(default = "default_thumbnail_size")]
@@ -60,6 +62,7 @@ impl Default for Settings {
             sticker_directory: None,
             recent_stickers: Vec::new(),
             close_on_copy: false,
+            auto_paste: false,
             grid_columns: DEFAULT_COLUMNS,
             thumbnail_size: DEFAULT_THUMBNAIL_SIZE,
             centered_window: false,
@@ -361,6 +364,7 @@ struct State {
     clear_recent: gtk::Button,
     recent: Vec<PathBuf>,
     close_on_copy: bool,
+    auto_paste: bool,
     grid_columns: u32,
     thumbnail_size: i32,
     centered_window: bool,
@@ -528,6 +532,7 @@ fn build_ui(app: &adw::Application) {
             .filter(|p| p.is_file())
             .collect(),
         close_on_copy: settings.close_on_copy,
+        auto_paste: settings.auto_paste,
         grid_columns: settings.grid_columns.clamp(3, 12),
         thumbnail_size,
         centered_window: settings.centered_window,
@@ -1136,6 +1141,19 @@ fn show_preferences(state: &Rc<RefCell<State>>) {
         });
     }
     group.add(&close_on_copy);
+    let auto_paste = adw::SwitchRow::builder()
+        .title("Вставлять автоматически")
+        .subtitle("Окно скрывается, и стикер сразу вставляется в поле ввода предыдущего окна. Нужен wtype (Wayland), ydotool или xdotool (X11)")
+        .build();
+    auto_paste.set_active(state.borrow().auto_paste);
+    {
+        let state = state.clone();
+        auto_paste.connect_active_notify(move |row| {
+            state.borrow_mut().auto_paste = row.is_active();
+            save_state(&state.borrow());
+        });
+    }
+    group.add(&auto_paste);
     let stay = adw::SwitchRow::builder()
         .title("Оставаться в фоне")
         .subtitle("Закрытие окна только прячет его, и повторное открытие мгновенное. Ctrl+Q завершает программу")
@@ -1440,14 +1458,14 @@ fn copy(state: &Rc<RefCell<State>>, path: &Path) {
         return;
     }
 
-    let (close_on_copy, window) = {
+    let (close_on_copy, auto_paste, window) = {
         let mut state = state.borrow_mut();
         state.clipboard_content = Some(provider);
         state.recent.retain(|sticker| sticker != path);
         state.recent.insert(0, path.to_path_buf());
         state.recent.truncate(RECENT_LIMIT);
         save_state(&state);
-        (state.close_on_copy, state.window.clone())
+        (state.close_on_copy, state.auto_paste, state.window.clone())
     };
     let name = path
         .file_stem()
@@ -1456,10 +1474,50 @@ fn copy(state: &Rc<RefCell<State>>, path: &Path) {
         .borrow()
         .toasts
         .add_toast(adw::Toast::new(&format!("Файл «{name}» передан в буфер обмена")));
+    if auto_paste {
+        match paste_command() {
+            Some(command) => {
+                // Hiding returns focus to the previous window; the key press is
+                // sent once the compositor has moved focus there.
+                window.set_visible(false);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(150));
+                    let _ = std::process::Command::new(command[0])
+                        .args(&command[1..])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                });
+                return;
+            }
+            None => state.borrow().toasts.add_toast(adw::Toast::new(
+                "Для автовставки установите wtype (Wayland) или xdotool (X11)",
+            )),
+        }
+    }
     // Keep the Wayland clipboard owner alive until the target app requests data.
     if close_on_copy {
         window.set_visible(false);
     }
+}
+
+/// A command that presses Ctrl+V in the focused window. wtype uses the Wayland
+/// virtual keyboard protocol (niri, Sway, Hyprland…); ydotool works through
+/// uinput on any session but needs its daemon; xdotool covers X11.
+fn paste_command() -> Option<&'static [&'static str]> {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let candidates: &[&'static [&'static str]] = if wayland {
+        &[
+            &["wtype", "-M", "ctrl", "v", "-m", "ctrl"],
+            &["ydotool", "key", "29:1", "47:1", "47:0", "29:0"],
+        ]
+    } else {
+        &[&["xdotool", "key", "--clearmodifiers", "ctrl+v"]]
+    };
+    candidates
+        .iter()
+        .copied()
+        .find(|command| glib::find_program_in_path(command[0]).is_some())
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -1483,6 +1541,7 @@ fn save_state(state: &State) {
             sticker_directory: state.directory.clone(),
             recent_stickers: state.recent.clone(),
             close_on_copy: state.close_on_copy,
+            auto_paste: state.auto_paste,
             grid_columns: state.grid_columns,
             thumbnail_size: state.thumbnail_size,
             centered_window: state.centered_window,
